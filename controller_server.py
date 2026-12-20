@@ -8,6 +8,13 @@ from machine import Pin, TouchPad
 
 from network_security import connected_devices, mac_for_ip, is_allowed
 
+try:
+    from config import ADMIN_KEY
+except ImportError:
+    ADMIN_KEY = ""
+
+ALLOWLIST_FILE = "allowlist.json"
+
 
 HTML = """<!DOCTYPE html>
 <html>
@@ -18,6 +25,9 @@ HTML = """<!DOCTYPE html>
 body { font-family: Arial; text-align: center; background: #eeeeee; padding: 20px; }
 .card { background: white; padding: 20px; margin: 15px auto; border-radius: 12px; max-width: 500px; }
 button { padding: 15px 25px; margin: 8px; font-size: 18px; }
+input { padding: 12px; margin: 6px; width: 85%; max-width: 360px; }
+.note { color: #555; font-size: 14px; }
+#allowResult { font-weight: bold; }
 </style>
 </head>
 <body>
@@ -35,6 +45,15 @@ button { padding: 15px 25px; margin: 8px; font-size: 18px; }
 <div class="card">
   <h3>Connected Devices</h3>
   <ul id="devices">Loading...</ul>
+</div>
+<div class="card">
+  <h3>Authorize a New Device</h3>
+  <p class="note">Enter its Wi-Fi MAC address, a display name, and the administrator password.</p>
+  <input id="newMac" placeholder="AA:BB:CC:DD:EE:FF" maxlength="17">
+  <input id="newName" placeholder="Device name" maxlength="32">
+  <input id="adminKey" type="password" placeholder="Administrator password">
+  <br><button onclick="authorizeDevice()">Authorize Device</button>
+  <p id="allowResult"></p>
 </div>
 <script>
 async function updateStatus() {
@@ -54,6 +73,30 @@ async function setLED(state) {
     });
     updateStatus();
   } catch (error) {}
+}
+async function authorizeDevice() {
+  const result = document.getElementById('allowResult');
+  result.textContent = 'Submitting...';
+  try {
+    const response = await fetch('/api/allowlist', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        mac: document.getElementById('newMac').value,
+        name: document.getElementById('newName').value,
+        admin_key: document.getElementById('adminKey').value
+      })
+    });
+    const data = await response.json();
+    result.textContent = data.message || data.error || 'Request failed';
+    if (response.ok) {
+      document.getElementById('newMac').value = '';
+      document.getElementById('newName').value = '';
+      updateDevices();
+    }
+  } catch (error) {
+    result.textContent = 'Could not contact ESP32';
+  }
 }
 async function updateDevices() {
   try {
@@ -84,6 +127,7 @@ class ESP32ControllerServer:
     def __init__(self, ap, allowlist):
         self.ap = ap
         self.allowlist = allowlist
+        self.load_saved_allowlist()
         self.led = Pin(2, Pin.OUT)
         self.led_state = "off"
         self.touches = 0
@@ -112,6 +156,42 @@ class ESP32ControllerServer:
         print("Touch baseline:", self.touch_baseline)
         print("HTTP server ready")
         print("Open http://192.168.4.1/")
+
+    def normalize_mac(self, value):
+        """Validate and normalize a colon-separated Wi-Fi MAC address."""
+        if not isinstance(value, str):
+            return None
+        parts = value.strip().lower().replace("-", ":").split(":")
+        if len(parts) != 6:
+            return None
+        for part in parts:
+            if len(part) != 2 or any(ch not in "0123456789abcdef" for ch in part):
+                return None
+        return ":".join(parts)
+
+    def load_saved_allowlist(self):
+        """Merge devices saved from the dashboard with the configured allow-list."""
+        try:
+            with open(ALLOWLIST_FILE, "r") as file:
+                saved = ujson.loads(file.read())
+            if isinstance(saved, dict):
+                for mac, name in saved.items():
+                    normalized = self.normalize_mac(mac)
+                    if normalized:
+                        self.allowlist[normalized] = str(name)[:32]
+            print("Loaded saved authorized devices:", len(saved))
+        except OSError:
+            print("No saved allow-list yet; using config.py devices")
+        except Exception as error:
+            print("Could not load saved allow-list:", error)
+
+    def save_allowlist(self):
+        """Persist the current allow-list in the ESP32 filesystem."""
+        saved = {}
+        for mac, name in self.allowlist.items():
+            saved[mac] = name
+        with open(ALLOWLIST_FILE, "w") as file:
+            file.write(ujson.dumps(saved))
 
     def set_led(self, state):
         self.led_state = state
@@ -234,6 +314,42 @@ class ESP32ControllerServer:
                     return self.json_response("400 Bad Request", {
                         "error": "Invalid JSON"
                     })
+
+            if method == "POST" and path == "/api/allowlist":
+                if not ADMIN_KEY:
+                    return self.json_response("503 Service Unavailable", {
+                        "error": "Device authorization is disabled: set ADMIN_KEY in config.py"
+                    })
+                try:
+                    data = ujson.loads(body.decode())
+                except Exception:
+                    return self.json_response("400 Bad Request", {"error": "Invalid JSON"})
+
+                supplied_key = data.get("admin_key", "")
+                if not isinstance(supplied_key, str) or supplied_key != ADMIN_KEY:
+                    return self.json_response("403 Forbidden", {"error": "Incorrect administrator password"})
+
+                mac = self.normalize_mac(data.get("mac", ""))
+                name = data.get("name", "")
+                if not mac:
+                    return self.json_response("400 Bad Request", {"error": "Enter a valid MAC address, e.g. AA:BB:CC:DD:EE:FF"})
+                if not isinstance(name, str) or not name.strip():
+                    return self.json_response("400 Bad Request", {"error": "Enter a device name"})
+
+                self.allowlist[mac] = name.strip()[:32]
+                try:
+                    self.save_allowlist()
+                except Exception as error:
+                    # Roll back the in-memory change if it could not be saved.
+                    print("Allow-list save error:", error)
+                    return self.json_response("500 Internal Server Error", {"error": "Could not save authorized devices"})
+
+                print("AUTHORIZED DEVICE ADDED", mac, self.allowlist[mac])
+                return self.json_response("200 OK", {
+                    "message": "Device authorized: " + mac,
+                    "mac": mac,
+                    "name": self.allowlist[mac]
+                })
 
             return self.response("404 Not Found", "Not found")
 
