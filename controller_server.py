@@ -104,6 +104,10 @@ class ESP32ControllerServer:
         self.poller = select.poll()
         self.poller.register(self.server, select.POLLIN)
         self.clients = {}
+        # Keep request sizes bounded so an incomplete/malicious client cannot
+        # consume all available ESP32 memory.
+        self.max_header_bytes = 2048
+        self.max_body_bytes = 1024
 
         print("Touch baseline:", self.touch_baseline)
         print("HTTP server ready")
@@ -158,6 +162,27 @@ class ESP32ControllerServer:
             "</body></html>"
         )
         return self.response("403 Forbidden", body)
+
+    def request_details(self, request):
+        """Return a safe method/path pair for server logging."""
+        try:
+            line = request.split(b"\r\n", 1)[0].decode()
+            parts = line.split()
+            if len(parts) >= 2:
+                return parts[0], parts[1].split("?", 1)[0]
+        except Exception:
+            pass
+        return "UNKNOWN", "/"
+
+    def log_request(self, client_data, method, path, response):
+        """Print one concise access-log entry after creating a response."""
+        try:
+            first_line = response.split(b"\r\n", 1)[0].decode()
+            status = first_line.split(" ", 1)[0]
+        except Exception:
+            status = "?"
+        print("HTTP", client_data["ip"], client_data["mac"],
+              method, path, status)
 
     def process_request(self, request):
         """Build the HTTP response for one complete request."""
@@ -257,7 +282,8 @@ class ESP32ControllerServer:
                 "input": b"",
                 "output": b"",
                 "sent": 0,
-                "last": time.ticks_ms()
+                "last": time.ticks_ms(),
+                "logged": False
             }
             self.poller.register(conn, select.POLLIN)
             print("ALLOW", remote_ip, mac, "/", "connected")
@@ -288,22 +314,48 @@ class ESP32ControllerServer:
                 request = data["input"]
                 header_end = request.find(b"\r\n\r\n")
 
-                if header_end >= 0:
-                    header_lines = request[:header_end].decode().split("\r\n")
-                    content_length = 0
-
-                    for line in header_lines[1:]:
-                        if line.lower().startswith("content-length:"):
-                            content_length = int(line.split(":", 1)[1].strip())
-
-                    received_body = len(request) - header_end - 4
-
-                    if received_body >= content_length:
-                        data["output"] = self.process_request(request)
+                if header_end < 0:
+                    if len(request) > self.max_header_bytes:
+                        data["output"] = self.response(
+                            "400 Bad Request", "Request headers too large")
                         data["sent"] = 0
                         self.poller.modify(client, select.POLLOUT)
+                    return
 
-            except Exception:
+                if header_end > self.max_header_bytes:
+                    data["output"] = self.response(
+                        "400 Bad Request", "Request headers too large")
+                    data["sent"] = 0
+                    self.poller.modify(client, select.POLLOUT)
+                    return
+
+                header_lines = request[:header_end].decode().split("\r\n")
+                content_length = 0
+
+                for line in header_lines[1:]:
+                    if line.lower().startswith("content-length:"):
+                        content_length = int(line.split(":", 1)[1].strip())
+                        break
+
+                if content_length < 0 or content_length > self.max_body_bytes:
+                    data["output"] = self.response(
+                        "400 Bad Request", "Invalid or oversized request body")
+                    data["sent"] = 0
+                    self.poller.modify(client, select.POLLOUT)
+                    return
+
+                received_body = len(request) - header_end - 4
+
+                if received_body >= content_length:
+                    method, path = self.request_details(request)
+                    data["output"] = self.process_request(request)
+                    data["sent"] = 0
+                    self.log_request(data, method, path, data["output"])
+                    data["logged"] = True
+                    self.poller.modify(client, select.POLLOUT)
+
+            except Exception as error:
+                print("Client receive error:", error)
                 self.close_client(client)
                 return
 
