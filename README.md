@@ -1,3 +1,5 @@
+
+
 # ESP32 Controller
 ### CSEN B403 – Introduction to Communication Networks
 
@@ -39,7 +41,7 @@ The ESP32 creates a wireless access point using MicroPython's `network` module.
 
 Configuration:
 
-- SSID: `CN-Team01`
+- SSID: `CN-Team30`
 - Security: WPA2
 - Default access point IP: `192.168.4.1`
 - DHCP: Enabled
@@ -116,7 +118,7 @@ Create `config.py` on the ESP32 using the project's configuration structure.
 Example configuration:
 
 ```python
-SSID = "CN-Team01"
+SSID = "CN-Team30"
 PASSWORD = "YOUR_WIFI_PASSWORD"
 
 AUTHORIZED_DEVICES = {
@@ -147,7 +149,7 @@ The ESP32 initializes the wireless access point and starts the HTTP server.
 
 ### Step 5: Connect client devices
 
-Connect a smartphone or laptop to the `CN-Team01` wireless network.
+Connect a smartphone or laptop to the `CN-Team30` wireless network.
 
 Open a browser and navigate to:
 
@@ -446,3 +448,4 @@ Testing confirmed that three client devices could connect simultaneously, contro
 The performance evaluation showed successful HTTP communication at both close and far distances, with response times varying under different wireless conditions.
 
 Overall, the project demonstrates how networking concepts can be implemented in a working embedded system.
+
