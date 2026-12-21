@@ -1,3 +1,4 @@
+
 """HTTP dashboard, JSON API, touch counter and non-blocking TCP server."""
 
 import socket
@@ -148,6 +149,7 @@ class ESP32ControllerServer:
         self.poller = select.poll()
         self.poller.register(self.server, select.POLLIN)
         self.clients = {}
+
         # Keep request sizes bounded so an incomplete/malicious client cannot
         # consume all available ESP32 memory.
         self.max_header_bytes = 2048
@@ -161,12 +163,18 @@ class ESP32ControllerServer:
         """Validate and normalize a colon-separated Wi-Fi MAC address."""
         if not isinstance(value, str):
             return None
+
         parts = value.strip().lower().replace("-", ":").split(":")
+
         if len(parts) != 6:
             return None
+
         for part in parts:
-            if len(part) != 2 or any(ch not in "0123456789abcdef" for ch in part):
+            if len(part) != 2 or any(
+                ch not in "0123456789abcdef" for ch in part
+            ):
                 return None
+
         return ":".join(parts)
 
     def load_saved_allowlist(self):
@@ -174,22 +182,28 @@ class ESP32ControllerServer:
         try:
             with open(ALLOWLIST_FILE, "r") as file:
                 saved = ujson.loads(file.read())
+
             if isinstance(saved, dict):
                 for mac, name in saved.items():
                     normalized = self.normalize_mac(mac)
                     if normalized:
                         self.allowlist[normalized] = str(name)[:32]
+
             print("Loaded saved authorized devices:", len(saved))
+
         except OSError:
             print("No saved allow-list yet; using config.py devices")
+
         except Exception as error:
             print("Could not load saved allow-list:", error)
 
     def save_allowlist(self):
         """Persist the current allow-list in the ESP32 filesystem."""
         saved = {}
+
         for mac, name in self.allowlist.items():
             saved[mac] = name
+
         with open(ALLOWLIST_FILE, "w") as file:
             file.write(ujson.dumps(saved))
 
@@ -200,6 +214,7 @@ class ESP32ControllerServer:
     def update_touch_sensor(self):
         """Poll at about 10 Hz; count one event per touch."""
         now = time.ticks_ms()
+
         if time.ticks_diff(now, self.last_touch_ms) < 100:
             return
 
@@ -227,6 +242,7 @@ class ESP32ControllerServer:
             "Cache-Control: no-store\r\n"
             "\r\n"
         )
+
         return headers.encode() + body
 
     def json_response(self, status, data):
@@ -234,6 +250,7 @@ class ESP32ControllerServer:
 
     def unauthorized_response(self, mac):
         shown_mac = mac if mac else "Unknown"
+
         body = (
             "<!doctype html><html><body>"
             "<h1>403 Forbidden</h1>"
@@ -241,6 +258,7 @@ class ESP32ControllerServer:
             "<p>Device MAC: " + shown_mac + "</p>"
             "</body></html>"
         )
+
         return self.response("403 Forbidden", body)
 
     def request_details(self, request):
@@ -248,10 +266,13 @@ class ESP32ControllerServer:
         try:
             line = request.split(b"\r\n", 1)[0].decode()
             parts = line.split()
+
             if len(parts) >= 2:
                 return parts[0], parts[1].split("?", 1)[0]
+
         except Exception:
             pass
+
         return "UNKNOWN", "/"
 
     def log_request(self, client_data, method, path, response):
@@ -259,15 +280,24 @@ class ESP32ControllerServer:
         try:
             first_line = response.split(b"\r\n", 1)[0].decode()
             status = first_line.split(" ", 1)[0]
+
         except Exception:
             status = "?"
-        print("HTTP", client_data["ip"], client_data["mac"],
-              method, path, status)
+
+        print(
+            "HTTP",
+            client_data["ip"],
+            client_data["mac"],
+            method,
+            path,
+            status
+        )
 
     def process_request(self, request):
         """Build the HTTP response for one complete request."""
         try:
             header_end = request.find(b"\r\n\r\n")
+
             if header_end < 0:
                 return self.response("400 Bad Request", "Bad request")
 
@@ -308,7 +338,11 @@ class ESP32ControllerServer:
                         })
 
                     self.set_led(state)
-                    return self.json_response("200 OK", {"led": self.led_state})
+
+                    return self.json_response(
+                        "200 OK",
+                        {"led": self.led_state}
+                    )
 
                 except Exception:
                     return self.json_response("400 Bad Request", {
@@ -320,31 +354,59 @@ class ESP32ControllerServer:
                     return self.json_response("503 Service Unavailable", {
                         "error": "Device authorization is disabled: set ADMIN_KEY in config.py"
                     })
+
                 try:
                     data = ujson.loads(body.decode())
+
                 except Exception:
-                    return self.json_response("400 Bad Request", {"error": "Invalid JSON"})
+                    return self.json_response("400 Bad Request", {
+                        "error": "Invalid JSON"
+                    })
 
                 supplied_key = data.get("admin_key", "")
+
                 if not isinstance(supplied_key, str) or supplied_key != ADMIN_KEY:
-                    return self.json_response("403 Forbidden", {"error": "Incorrect administrator password"})
+                    return self.json_response("403 Forbidden", {
+                        "error": "Incorrect administrator password"
+                    })
 
                 mac = self.normalize_mac(data.get("mac", ""))
                 name = data.get("name", "")
+
                 if not mac:
-                    return self.json_response("400 Bad Request", {"error": "Enter a valid MAC address, e.g. AA:BB:CC:DD:EE:FF"})
+                    return self.json_response("400 Bad Request", {
+                        "error": "Enter a valid MAC address, e.g. AA:BB:CC:DD:EE:FF"
+                    })
+
                 if not isinstance(name, str) or not name.strip():
-                    return self.json_response("400 Bad Request", {"error": "Enter a device name"})
+                    return self.json_response("400 Bad Request", {
+                        "error": "Enter a device name"
+                    })
+
+                # Save the previous state so it can be restored if saving fails.
+                had_previous_name = mac in self.allowlist
+                previous_name = self.allowlist.get(mac)
 
                 self.allowlist[mac] = name.strip()[:32]
+
                 try:
                     self.save_allowlist()
+
                 except Exception as error:
                     # Roll back the in-memory change if it could not be saved.
+                    if had_previous_name:
+                        self.allowlist[mac] = previous_name
+                    else:
+                        self.allowlist.pop(mac, None)
+
                     print("Allow-list save error:", error)
-                    return self.json_response("500 Internal Server Error", {"error": "Could not save authorized devices"})
+
+                    return self.json_response("500 Internal Server Error", {
+                        "error": "Could not save authorized devices"
+                    })
 
                 print("AUTHORIZED DEVICE ADDED", mac, self.allowlist[mac])
+
                 return self.json_response("200 OK", {
                     "message": "Device authorized: " + mac,
                     "mac": mac,
@@ -362,29 +424,35 @@ class ESP32ControllerServer:
             self.poller.unregister(client)
         except Exception:
             pass
+
         try:
             client.close()
         except Exception:
             pass
+
         self.clients.pop(client, None)
 
     def reject_client(self, conn, remote_ip, mac):
         response = self.unauthorized_response(mac)
+
         try:
             conn.setblocking(True)
             conn.sendall(response)
         except Exception:
             pass
+
         try:
             conn.close()
         except Exception:
             pass
+
         print("DENY", remote_ip, mac, "/", "403")
 
     def accept_client(self):
         try:
             conn, address = self.server.accept()
             conn.setblocking(False)
+
             remote_ip = address[0]
             mac = mac_for_ip(self.ap, self.allowlist, remote_ip)
 
@@ -401,7 +469,9 @@ class ESP32ControllerServer:
                 "last": time.ticks_ms(),
                 "logged": False
             }
+
             self.poller.register(conn, select.POLLIN)
+
             print("ALLOW", remote_ip, mac, "/", "connected")
 
         except Exception as error:
@@ -420,6 +490,7 @@ class ESP32ControllerServer:
         if event & select.POLLIN:
             try:
                 chunk = client.recv(1024)
+
                 if not chunk:
                     self.close_client(client)
                     return
@@ -433,14 +504,19 @@ class ESP32ControllerServer:
                 if header_end < 0:
                     if len(request) > self.max_header_bytes:
                         data["output"] = self.response(
-                            "400 Bad Request", "Request headers too large")
+                            "400 Bad Request",
+                            "Request headers too large"
+                        )
                         data["sent"] = 0
                         self.poller.modify(client, select.POLLOUT)
+
                     return
 
                 if header_end > self.max_header_bytes:
                     data["output"] = self.response(
-                        "400 Bad Request", "Request headers too large")
+                        "400 Bad Request",
+                        "Request headers too large"
+                    )
                     data["sent"] = 0
                     self.poller.modify(client, select.POLLOUT)
                     return
@@ -450,12 +526,16 @@ class ESP32ControllerServer:
 
                 for line in header_lines[1:]:
                     if line.lower().startswith("content-length:"):
-                        content_length = int(line.split(":", 1)[1].strip())
+                        content_length = int(
+                            line.split(":", 1)[1].strip()
+                        )
                         break
 
                 if content_length < 0 or content_length > self.max_body_bytes:
                     data["output"] = self.response(
-                        "400 Bad Request", "Invalid or oversized request body")
+                        "400 Bad Request",
+                        "Invalid or oversized request body"
+                    )
                     data["sent"] = 0
                     self.poller.modify(client, select.POLLOUT)
                     return
@@ -464,9 +544,17 @@ class ESP32ControllerServer:
 
                 if received_body >= content_length:
                     method, path = self.request_details(request)
+
                     data["output"] = self.process_request(request)
                     data["sent"] = 0
-                    self.log_request(data, method, path, data["output"])
+
+                    self.log_request(
+                        data,
+                        method,
+                        path,
+                        data["output"]
+                    )
+
                     data["logged"] = True
                     self.poller.modify(client, select.POLLOUT)
 
@@ -482,9 +570,11 @@ class ESP32ControllerServer:
 
                 if sent < len(output):
                     count = client.send(output[sent:])
+
                     if count <= 0:
                         self.close_client(client)
                         return
+
                     data["sent"] += count
 
                 if data["sent"] >= len(output):
@@ -506,6 +596,10 @@ class ESP32ControllerServer:
                     self.handle_client_event(sock, event)
 
             now = time.ticks_ms()
+
             for client in list(self.clients):
-                if time.ticks_diff(now, self.clients[client]["last"]) > 10000:
+                if time.ticks_diff(
+                    now,
+                    self.clients[client]["last"]
+                ) > 10000:
                     self.close_client(client)
