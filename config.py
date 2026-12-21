@@ -19,3 +19,4 @@ ADMIN_KEY = "NetworksProject"
 # Maximum simultaneous Wi-Fi clients
 MAX_CLIENTS = 10
 
+
