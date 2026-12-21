@@ -59,9 +59,16 @@ def connected_devices(ap, allowlist):
 
 def mac_for_ip(ap, allowlist, client_ip):
     """Find the MAC address associated with a TCP client's IP address."""
-    for device in connected_devices(ap, allowlist):
-        if device["ip"] == client_ip:
-            return device["mac"]
+    for attempt in range(5):
+        for device in connected_devices(ap, allowlist):
+            if device["ip"] == client_ip:
+                return device["mac"]
+
+        # Allow DHCP a short time to complete its IP assignment.
+        if attempt < 4:
+            import time
+            time.sleep_ms(100)
+
     return None
 
 
